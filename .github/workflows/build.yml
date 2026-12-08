@@ -1,0 +1,58 @@
+name: Build BridgeTap Launcher
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '3'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Download the latest BridgeTap OneClient release (bundled fallback)
+        shell: pwsh
+        run: |
+          gh release download --repo sgggnnn/bridgetap --pattern '*-OneClient.jar' --dir payload
+          $jar = Get-ChildItem payload -Filter '*-OneClient.jar' | Select-Object -First 1
+          if (!$jar) { throw 'The latest BridgeTap release has no OneClient JAR.' }
+          "PAYLOAD=$($jar.FullName)" >> $env:GITHUB_ENV
+      - name: Validate payload handling
+        run: python -m unittest tests/test_payload.py
+      - name: Prepare launcher source
+        run: python prepare-launcher.py --jar "$env:PAYLOAD" --destination build/BridgeTapClient
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'build/BridgeTapClient -> target'
+          cache-on-failure: true
+      - name: Test version selection and auto-update
+        working-directory: build/BridgeTapClient
+        run: cargo test --locked -p oneclient_core --lib bridgetap
+      - name: Build launcher
+        working-directory: build/BridgeTapClient
+        run: cargo build --locked --release -p oneclient_app
+      - name: Collect executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/BridgeTapClient/target/release/oneclient_app.exe dist/BridgeTapLauncher.exe
+          (Get-FileHash dist/BridgeTapLauncher.exe -Algorithm SHA256).Hash.ToLower() + '  BridgeTapLauncher.exe' | Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BridgeTapLauncher-windows-x64
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: gh release create $env:GITHUB_REF_NAME dist/BridgeTapLauncher.exe dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --title "BridgeTap Launcher $env:GITHUB_REF_NAME" --notes-file RELEASE.md
